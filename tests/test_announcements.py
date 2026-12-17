@@ -231,11 +231,12 @@ class RepoContentFileTest(unittest.TestCase):
             with self.subTest(entry=entry.get("name") or entry.get("text")):
                 self.assertIsNotNone(announcements._normalize(entry, now))
 
-    def test_four_season_sales_present(self):
-        """四大季节特卖是重点（.scratch/.../festivals.md §三）；缺一个就是漏维护。"""
-        text = " ".join(e.get("name", "") for e in announcements.load()["festivals"])
-        for word in ("春季特卖", "夏季特卖", "秋季特卖", "冬季特卖"):
-            self.assertIn(word, text)
+    def test_festivals_sorted_by_start(self):
+        """活动按 start 升序排列，过期条目及时删除（用户 2026-12-17 定）。"""
+        starts = [announcements.parse_time(e.get("start"), ZONE)
+                  for e in announcements.load()["festivals"]]
+        self.assertTrue(starts, "content/announcements.json 里的活动列表是空的")
+        self.assertEqual(starts, sorted(starts))
 
 
 if __name__ == "__main__":
