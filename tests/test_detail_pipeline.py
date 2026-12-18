@@ -17,7 +17,7 @@ from __future__ import annotations
 import sys
 import tempfile
 import unittest
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -273,6 +273,87 @@ class FetchDetailsTest(unittest.TestCase):
         self.assertEqual(stats["fetched"], 2)
         self.assertEqual(itad.asked_info, ["uuid-1"])
         self.assertEqual(self.state.meta("uuid-1")["appid"], 101)
+
+    def test_zero_reviews_gets_fetched_at_and_converges_cold(self):
+        """确认 0 条评价（GetItems 回 0/0）要写 fetched_at 并走冷门收敛，
+        不再永远停在「详情待补」。"""
+        zero = GameMeta(appid=100, name="无评测游戏", reviews={"score": 0, "count": 0},
+                        publishers=[], developers=[], release_date=1700000000)
+        itad = FakeItad(lookup={"uuid-0": 100})
+        browse = FakeBrowse(metas={100: zero})
+        stats = fetch_details(itad, self.state, self.entries[:1], CFG, NOW, browse=browse)
+        self.assertEqual(stats["fetched"], 1)
+        # 写入动态层（fetched_at 有了 → 不再是待补）
+        dyn = self.state.dyn("uuid-0")
+        self.assertEqual(dyn["reviews"], {"score": 0, "count": 0})
+        self.assertEqual(dyn["fetched_at"], NOW.isoformat(timespec="seconds"))
+        listing = apply_listing(self.state, self.entries[:1], CFG, NOW)
+        self.assertEqual(listing, {"unlisted": 1, "relisted": 0})
+        self.assertIsNotNone(self.state.unlisted("uuid-0"))
+        self.assertIsNone(self.state.dyn("uuid-0"))
+        item = merge_details(self.state, self.entries[:1], CFG)[0]
+        self.assertEqual(item["tier"], classify.TIER_COLD)
+
+    def test_fallback_no_appid_without_reviews_converges_cold(self):
+        """info/v2 成功但无 appid 且无 Steam 好评率（sub/bundle）→ 按 0 条评价收敛冷门，
+        不落入「每轮重抓仍待补」的死循环。"""
+        itad = FakeItad(lookup={}, info_map={
+            "uuid-0": {"appid": None, "reviews": None,
+                       "publishers": [], "developers": [], "stats": None}})
+        stats = fetch_details(itad, self.state, self.entries[:1], CFG, NOW, browse=FakeBrowse())
+        self.assertEqual(stats["fetched"], 1)
+        dyn = self.state.dyn("uuid-0")
+        self.assertEqual(dyn["reviews"], {"score": 0, "count": 0})
+        self.assertIsNotNone(dyn.get("fetched_at"))
+        listing = apply_listing(self.state, self.entries[:1], CFG, NOW)
+        self.assertEqual(listing, {"unlisted": 1, "relisted": 0})
+        self.assertIsNotNone(self.state.unlisted("uuid-0"))
+        item = merge_details(self.state, self.entries[:1], CFG)[0]
+        self.assertEqual(item["tier"], classify.TIER_COLD)
+
+    def test_fallback_does_not_overwrite_existing_reviews_with_zero(self):
+        """回归锁：已有好评率的条目走 info/v2 降级且无 appid/无 reviews 时，
+        不得被合成为 0/0 覆盖（保留 None 走 set_meta 保护闸，不误判冷门）。"""
+        old_now = NOW - timedelta(days=4)   # 超过 3 天 TTL → 会被派生为目标
+        self.state.set_meta("uuid-0", 100, {"score": 88, "count": 5000}, old_now)
+        itad = FakeItad(lookup={}, info_map={
+            "uuid-0": {"appid": None, "reviews": None,
+                       "publishers": [], "developers": [], "stats": None}})
+        fetch_details(itad, self.state, self.entries[:1], CFG, NOW, browse=FakeBrowse())
+        dyn = self.state.dyn("uuid-0")
+        self.assertEqual(dyn["reviews"], {"score": 88, "count": 5000})
+        self.assertEqual(dyn["fetched_at"], old_now.isoformat(timespec="seconds"))
+        listing = apply_listing(self.state, self.entries[:1], CFG, NOW)
+        self.assertEqual(listing, {"unlisted": 0, "relisted": 0})
+        self.assertIsNone(self.state.unlisted("uuid-0"))
+
+    def test_fallback_with_appid_and_no_reviews_stays_pending(self):
+        """info/v2 降级拿到 appid 但暂无好评率 → 保持待补（下轮 GetItems 重试），
+        不合成 0/0 误判冷门。"""
+        itad = FakeItad(lookup={}, info_map={
+            "uuid-0": {"appid": 100, "reviews": None,
+                       "publishers": [], "developers": [], "stats": None}})
+        fetch_details(itad, self.state, self.entries[:1], CFG, NOW, browse=FakeBrowse())
+        dyn = self.state.dyn("uuid-0") or {}
+        self.assertNotIn("fetched_at", dyn)
+        self.assertIsNone(dyn.get("reviews"))
+        listing = apply_listing(self.state, self.entries[:1], CFG, NOW)
+        self.assertEqual(listing, {"unlisted": 0, "relisted": 0})
+
+    def test_getitems_missing_reviews_stays_pending(self):
+        """GetItems 成功但 summary_filtered 缺失（reviews=None）→ 数据不可用，
+        保持待补，不能当已确认 0 条评价。"""
+        no_rev = GameMeta(appid=100, name="某游戏", reviews=None,
+                          publishers=[], developers=[], release_date=1700000000)
+        itad = FakeItad(lookup={"uuid-0": 100})
+        browse = FakeBrowse(metas={100: no_rev})
+        stats = fetch_details(itad, self.state, self.entries[:1], CFG, NOW, browse=browse)
+        self.assertEqual(stats["fetched"], 1)
+        dyn = self.state.dyn("uuid-0") or {}
+        self.assertNotIn("fetched_at", dyn)
+        self.assertNotIn("reviews", dyn)
+        item = merge_details(self.state, self.entries[:1], CFG)[0]
+        self.assertEqual(item["tier"], classify.TIER_PENDING)
 
     def test_circuit_breaker_after_three_batch_failures(self):
         """连续 3 批 GetItems 失败即熔断：剩余批次不再重试，直接进降级池。"""

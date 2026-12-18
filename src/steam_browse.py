@@ -122,7 +122,9 @@ class GameMeta:
     #: 商店标题（``language=schinese`` 时有中文标题的游戏即中文名，
     #: 没有中文标题的回落英文名 —— 与 appdetails 同款行为，属正常）
     name: str | None
-    #: ``{"score": 0~100, "count": int}``，取 ``reviews.summary_filtered``；无有效评测 None
+    #: ``{"score": 0~100, "count": int}``，取 ``reviews.summary_filtered``；
+    #: 0 条评价明确回 ``{"score": 0, "count": 0}``（已确认无评价，按冷门收敛），
+    #: summary / review_count 缺失才回 None（数据不可用，下轮重试）
     reviews: dict | None
     publishers: list
     developers: list
@@ -196,18 +198,31 @@ def cover_url(tail: str | None) -> str | None:
 def _reviews(raw) -> dict | None:
     """只读 ``summary_filtered``（另两套 summary 实测恒为 None，不回退）。
 
-    **count 为 0（或缺失）→ 返回 None**，与 :meth:`ItadClient.fetch_info`
-    的「无有效 Steam 评测 → None」口径对齐（P7 实测：无评测游戏 GetItems 回
-    0/0、ITAD 回 None，两边语义相同）。若保留 0/0，S2 的派生欠账按
-    「有 reviews」判定时会把无评测游戏误当成已抓到详情。
+    **``review_count`` 明确为 0 → 返回 ``{"score": 0, "count": 0}``**：这是已确认的
+    「0 条评价」（P7 实测无评测游戏 GetItems 回 0/0），要落库写 ``fetched_at`` 并按
+    冷门档收敛为 unlisted —— 否则它每轮都被当成「还没抓过详情」，折扣过期后更永远
+    补不到（docs/pipeline.md「详情管线」）。``summary_filtered`` / ``percent_positive``
+    / ``review_count`` 缺失、负数或非法类型都是数据不可用 → 返回 None，保留旧值、下轮重试。
     """
-    summary = (raw or {}).get("summary_filtered")
+    summary = raw.get("summary_filtered") if isinstance(raw, dict) else None
     if not isinstance(summary, dict) or summary.get("percent_positive") is None:
         return None
-    count = int(summary.get("review_count") or 0)
-    if count <= 0:
+    try:
+        score = int(summary["percent_positive"])
+    except (TypeError, ValueError):
         return None
-    return {"score": int(summary["percent_positive"]), "count": count}
+    raw_count = summary.get("review_count")
+    if raw_count is None:
+        return None
+    try:
+        count = int(raw_count)
+    except (TypeError, ValueError):
+        return None
+    if count < 0:
+        return None
+    if count == 0:
+        return {"score": 0, "count": 0}
+    return {"score": score, "count": count}
 
 
 def _party_list(raw) -> list:

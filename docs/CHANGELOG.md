@@ -8,6 +8,20 @@
 
 ---
 
+## 2026-12-18 · 0 评价条目按冷门收敛，不再滞留「详情待补」
+
+- **0 条评价是已确认结果，不是抓取失败**：GetItems `summary_filtered.review_count`
+  明确为 0 时返回 `{"score": 0, "count": 0}`（原返回 None → 不写 `fetched_at` → 永远算
+  「没抓过详情」，每轮重抓，折扣过期后又被非活跃闸门挡住）；`summary_filtered` /
+  `percent_positive` / `review_count` 缺失，或 `review_count` 为负数/非法类型时返回 None，
+  保留旧值、下轮重试。
+- **info/v2 降级同样收敛**：请求成功但无 appid、状态库无已知 appid 且无已有 reviews 的
+  sub/bundle 也按 0 条评价写入，避免「每轮待补却永远补不到」；已有 reviews 仍走 None 保护闸。
+- **数据修复**：data 分支把历史 5,224 条无评价/无 appid 待补条目收敛为冷门（unlisted），
+  `detail_pending` 清零，`expiring.json` 快照 73 → 9 条。
+
+---
+
 ## 2026-11-25 · daily 改由外部调度 06:20 触发 + 07:30 失败重跑 · 预抓提前到 09:14
 
 - **GitHub 侧不再有 daily 主跑的定时**：删除 `14 19`（03:14 主跑）与 `21 21`（05:21 补跑）

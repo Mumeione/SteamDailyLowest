@@ -570,7 +570,19 @@ def fetch_details(client: ItadClient, state: State, targets: list[dict], cfg: di
             log(f"[warn] 详情为空，标记「详情待补」：{entry.get('title')}")
             state.set_detail_failed(gid, now)
             continue
-        state.set_meta(gid, info.get("appid"), info.get("reviews"), now,
+        reviews = info.get("reviews")
+        existing_reviews = (state.dyn(gid) or {}).get("reviews")
+        if (reviews is None
+                and not info.get("appid")
+                and not state.has_appid(gid)
+                and existing_reviews is None):
+            # 无 appid 的 sub/bundle 拿不到 Steam 评价（info/v2 成功但无有效 Steam 好评率）：
+            # 按「确认 0 条评价」写入，落 fetched_at 并归冷门（unlisted），
+            # 否则它每轮都会被派生为待补、永远补不到。
+            # ⚠️ 已有 appid / 已有 reviews 的条目不走这里：保留 None 交给 set_meta 保护闸，
+            # 避免 info/v2 抖动把已抓到的好评率覆盖成 0/0 并误判冷门。
+            reviews = {"score": 0, "count": 0}
+        state.set_meta(gid, info.get("appid"), reviews, now,
                        publishers=info.get("publishers"),
                        developers=info.get("developers"),
                        stats=info.get("stats"))

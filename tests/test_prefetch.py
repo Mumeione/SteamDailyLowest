@@ -148,6 +148,19 @@ class PrefetchTest(unittest.TestCase):
         # 没抓到的条目依然留在 seen_deal（主跑已攒库），等下轮预算
         self.assertEqual(len(self.state.seen_deal), 5)
 
+    def test_zero_review_converges_cold(self):
+        """预抓路径：info/v2 成功但无 appid/无评价 → 0 条评价收敛冷门（unlisted），
+        不无限滞留待补。"""
+        self._seed()
+        self.cfg["prefetch_daily_budget"] = 1
+        # 最新出现的 uuid-4 排第一；返回无 appid 且无 Steam 好评率
+        client = FakeItadClient({"uuid-4": {
+            "appid": None, "reviews": None,
+            "publishers": [], "developers": [], "stats": None}}, lookup={})
+        self._run(client, FakeSteamClient(self.steam_info))
+        self.assertIsNotNone(self.state.unlisted("uuid-4"))
+        self.assertIsNone(self.state.dyn("uuid-4"))
+
     def test_budget_zero_disables(self):
         self._seed()
         self.cfg["prefetch_daily_budget"] = 0

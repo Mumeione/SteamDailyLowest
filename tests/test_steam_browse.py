@@ -197,14 +197,29 @@ class ParseItemTest(unittest.TestCase):
         meta = parse_store_item({**FULL_ITEM, "reviews": None})
         self.assertIsNone(meta.reviews)
 
-    def test_reviews_zero_count_normalized_to_none(self):
-        """count 缺失 / 0/0 → None（P7 实测无评测游戏 GetItems 回 0/0、ITAD 回 None，
-        两源必须同口径，否则 S2 派生欠账会把无评测游戏当「已有详情」）。"""
+    def test_reviews_zero_count_is_confirmed_empty(self):
+        """review_count 明确为 0（P7 实测无评测游戏 GetItems 回 0/0）→
+        ``{"score": 0, "count": 0}``（已确认 0 条评价，落 fetched_at 按冷门收敛）；
+        review_count 缺失 / 负数 / 非法类型才是数据不可用 → None（下轮重试）。"""
         meta = parse_store_item({**FULL_ITEM, "reviews": {
             "summary_filtered": {"percent_positive": 70}}})
         self.assertIsNone(meta.reviews)
         meta = parse_store_item({**FULL_ITEM, "reviews": {
             "summary_filtered": {"review_count": 0, "percent_positive": 0}}})
+        self.assertEqual(meta.reviews, {"score": 0, "count": 0})
+        meta = parse_store_item({**FULL_ITEM, "reviews": {
+            "summary_filtered": {"review_count": -1, "percent_positive": 70}}})
+        self.assertIsNone(meta.reviews)
+        meta = parse_store_item({**FULL_ITEM, "reviews": {
+            "summary_filtered": {"review_count": "abc", "percent_positive": 70}}})
+        self.assertIsNone(meta.reviews)
+        meta = parse_store_item({**FULL_ITEM, "reviews": {
+            "summary_filtered": {"review_count": 5}}})   # percent_positive 缺失
+        self.assertIsNone(meta.reviews)
+        meta = parse_store_item({**FULL_ITEM, "reviews": {
+            "summary_filtered": {"review_count": 0, "percent_positive": "abc"}}})
+        self.assertIsNone(meta.reviews)
+        meta = parse_store_item({**FULL_ITEM, "reviews": "not-a-dict"})
         self.assertIsNone(meta.reviews)
 
     def test_reviews_zero_score_with_reviews_kept(self):

@@ -78,6 +78,13 @@
    `detail_fallback_budget`（默认 1000）—— 降级 1 请求/条，必须设界；
    GetItems 正常时该路径平时为空。
 
+确认「0 条评价」的条目要落 `fetched_at` 并按冷门档收敛：GetItems 的
+`review_count` 明确为 0 时返回已确认的 0 条评价（返回形态见
+[data-sources.md](data-sources.md)）；降级成功但无 appid、状态库无已知 appid 且无已有
+reviews 的 sub/bundle 同样按 0 条评价写入。已有 reviews 的条目仍走 None 保护闸保留旧值、
+下轮重试，不被降级覆盖。否则确认 0 评价的条目永远算「没抓过详情」，每轮重抓、折扣过期
+后更被非活跃闸门挡住而永远补不到（docs/domain-rules.md「好评分档」）。
+
 写完 `seen_deal` **立刻 `save()`**——否则一旦详情全部失败，这一轮 5000 多条攒库会被一起丢掉。
 
 **「越跑越全」是天然成立的**：某个游戏只要**下一次重新打折**，它就会重新进入

@@ -138,8 +138,11 @@ deal:  shop{id:61,name:"Steam"} / price / regular / cut / voucher
 ]
 ```
 
-`score` 是 0–100 好评率，`count` 是评价数。**必须只取 `source == "Steam"` 那条**，
-并**同时卡 `count`**。
+`score` 是 0–100 好评率，`count` 是评价数。**必须只取 `source == "Steam"` 且 `score` 非空
+那条**（`count` 缺失按 0 记）。没有有效 Steam 好评率时 `fetch_info` 返回 `reviews=None`。
+降级路径只有在无 appid、状态库无已知 appid 且无已有 reviews 时，才把这种成功响应按
+「确认 0 条评价」收敛；已有 reviews 仍走 `set_meta` 的 None 保护闸、保留旧值下轮重试
+（见 [pipeline.md](pipeline.md)「详情管线」）。
 
 ### ✅ ITAD ↔ Steam appid 映射能力
 
@@ -188,6 +191,10 @@ deal:  shop{id:61,name:"Steam"} / price / regular / cut / voucher
 - 按需返回（`data_request` 显式开关）：`include_basic_info`（厂商）、`include_reviews`
   （好评率）、`include_release`（发行日期）、`include_assets`（封面，2026-10-10 起
   为「ITAD 无 boxart 的条目」补缺而开）；没开的字段响应里是 null
+- **无评测游戏**：`reviews.summary_filtered` 会返回 `review_count: 0, percent_positive: 0`
+  （`无用户评测`）—— 这是**已确认的 0 条评价**，客户端落为 `{"score": 0, "count": 0}`、
+  写 `fetched_at` 并按冷门档收敛；`summary_filtered` / `percent_positive` / `review_count`
+  缺失，或 `review_count` 为负数/非法类型时返回 `None`（数据不可用，保留旧值、下轮重试）
 - **封面**：`assets.library_capsule`（300×450 竖版，卡片 3:4 容器吻合）。文件名/子目录
   **不固定**（`library_600x900.jpg` / `library_600x900_schinese.jpg` / `portrait.png` /
   `<hash>/library_capsule.jpg` 都出现过）——**必须用服务端给的真实值**，不能由 appid 现拼
