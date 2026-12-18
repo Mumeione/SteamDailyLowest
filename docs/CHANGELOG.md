@@ -22,20 +22,6 @@
 
 ---
 
-## 2026-12-18 · 小黑盒中文名回填迁移到批量接口
-
-- **失败根因**：`backfill_cn_names` 使用的 `GET /game/web/get_game_detail/` 已返回
-  **HTTP 404**（GitHub runner 与本地沙箱一致，不是 IP 封禁/风控）。
-- **新接口**：`GET /game/get_game_infos/?appids=<a,b,…>`（网页端公共参数 + `_time`/
-  `nonce`/`hkey` 签名，免登录），返回 `base_infos[]` 的 `steam_appid` + `name`；
-  实测 500 appid/批、1110 个目标 3 次请求全部返回。签名算法与抓包样本见
-  `src/heybox.py` / `tests/test_heybox.py`，实测口径见 `docs/data-sources.md`「小黑盒」。
-- **回填脚本**：`backfill_cn_names.py` 改为批量拉取（`--batch-size`，默认 500）、
-  `status=failed` 响亮报错而不是当落空；`limit` 仍按 appid 数计，风控/失败中止与
-  负缓存语义不变。
-
----
-
 ## 2026-11-25 · daily 改由外部调度 06:20 触发 + 07:30 失败重跑 · 预抓提前到 09:14
 
 - **GitHub 侧不再有 daily 主跑的定时**：删除 `14 19`（03:14 主跑）与 `21 21`（05:21 补跑）

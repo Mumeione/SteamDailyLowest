@@ -1,15 +1,13 @@
 # -*- coding: utf-8 -*-
-"""小黑盒客户端（``src/heybox.py``，2026-10-09；2026-12-18 改批量接口）单测。
+"""小黑盒客户端（``src/heybox.py``，2026-10-09）单测。
 
 不发任何网络请求（``session`` 注入假对象）。覆盖：
 
 - :func:`is_cn_name` 质量闸：单字《茧》过 / 假名拒 / 繁体过 / 纯英文拒；
-- :func:`hkey` 签名算法：用真实抓包样本锁定（算法漂移测试先红）；
-- :func:`parse_infos` 批量响应收敛（status ok / error / 缺字段 / 空名）；
-- :meth:`HeyboxClient.fetch_names` 批量请求形态（``get_game_infos`` + 签名字段）、
-  分批/去重、status failed 响亮报错、403/429 → :class:`HeyboxBlocked` ——
-  **架构红线**：``error_cls`` / ``blocked_cls`` 必须挂对，否则调用方
-  ``except HeyboxError`` 静默失效（卡片 01 的教训）。
+- :func:`parse_name` 响应收敛（status ok / error / 缺 result / 空 name）；
+- :meth:`HeyboxClient.fetch_name` 走底座 ``request``（200 正常 / 403×2 →
+  :class:`HeyboxBlocked`）—— **架构红线**：``error_cls`` / ``blocked_cls``
+  必须挂对，否则调用方 ``except HeyboxError`` 静默失效（卡片 01 的教训）。
 """
 from __future__ import annotations
 
@@ -20,18 +18,12 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src.heybox import (  # noqa: E402
-    BASE,
-    PATH_INFOS,
-    WEB_BASE_PARAMS,
     HeyboxBlocked,
     HeyboxClient,
     HeyboxError,
-    gen_nonce,
     has_cjk,
-    hkey,
     is_cn_name,
-    parse_infos,
-    signed_params,
+    parse_name,
 )
 from src.httpclient import Blocked, HttpError  # noqa: E402
 from src.ratelimit import RateLimiter  # noqa: E402
@@ -61,13 +53,8 @@ class FakeSession:
         self.calls: list[dict] = []
 
     def request(self, method, url, params=None, json=None, timeout=None, **kw):
-        self.calls.append({"method": method, "url": url, "params": params,
-                           "headers": kw.get("headers")})
+        self.calls.append({"method": method, "url": url, "params": params})
         return self.responses.pop(0)
-
-
-def infos_payload(items):
-    return {"status": "ok", "msg": "", "result": {"base_infos": items}}
 
 
 class IsCnNameTest(unittest.TestCase):
@@ -102,63 +89,22 @@ class IsCnNameTest(unittest.TestCase):
         self.assertFalse(has_cjk("ここのつ"))               # 假名不是汉字
 
 
-class HkeyTest(unittest.TestCase):
-    """签名算法锁定：样本来自官方 web bundle 真实抓包（与开源实现对照一致）。"""
+class ParseNameTest(unittest.TestCase):
+    def test_ok_shape(self):
+        payload = {"status": "ok", "msg": "", "result": {"name": "文明6"}}
+        self.assertEqual(parse_name(payload), "文明6")
 
-    SAMPLES = [
-        ("/bbs/app/feeds", 1793159576, "E228D657D7AE3182EFDA4283E2C32F06", "VS2S006"),
-        ("/bbs/app/feeds/banner", 1793159576, "B358F4066EC902AACCE68BBCA66EDDE2", "D7PV763"),
-        ("/account/restore_login", 1793159576, "22BF3B0F660816C5929439F2E9D80299", "YT0TV70"),
-        ("/bbs/app/topic/categories", 1793159576, "D78865C774303864E97ECB6119BC30C4", "VUP1022"),
-    ]
+    def test_strips_whitespace(self):
+        payload = {"status": "ok", "result": {"name": " 文明6 "}}
+        self.assertEqual(parse_name(payload), "文明6")
 
-    def test_known_samples(self):
-        for path, ts, nonce, expect in self.SAMPLES:
-            with self.subTest(path=path):
-                self.assertEqual(hkey(path, ts, nonce), expect)
-
-    def test_path_with_or_without_trailing_slash_same_signature(self):
-        self.assertEqual(hkey("/game/get_game_infos", 1793159576, "A" * 32),
-                         hkey("/game/get_game_infos/", 1793159576, "A" * 32))
-        self.assertEqual(hkey("/game/get_game_infos?appids=1", 1793159576, "A" * 32),
-                         hkey("/game/get_game_infos/", 1793159576, "A" * 32))
-
-    def test_signed_params_shape(self):
-        params = signed_params("/game/get_game_infos/", timestamp=1793159576,
-                               nonce="E228D657D7AE3182EFDA4283E2C32F06")
-        self.assertEqual(params["_time"], 1793159576)
-        self.assertEqual(params["nonce"], "E228D657D7AE3182EFDA4283E2C32F06")
-        self.assertEqual(len(params["hkey"]), 7)
-        self.assertEqual(params["hkey"],
-                         hkey("/game/get_game_infos/", 1793159576,
-                              "E228D657D7AE3182EFDA4283E2C32F06"))
-
-    def test_gen_nonce(self):
-        nonce = gen_nonce()
-        self.assertEqual(len(nonce), 32)
-        self.assertTrue(all(c in "0123456789ABCDEF" for c in nonce))
-
-
-class ParseInfosTest(unittest.TestCase):
-    def test_ok_shape_with_skipping(self):
-        payload = infos_payload([
-            {"steam_appid": 289070, "name": " 文明6 "},
-            {"steam_appid": 1030300, "name": "空洞骑士：丝之歌"},
-            {"steam_appid": 42, "name": "   "},                 # 空名跳过
-            {"steam_appid": "bad", "name": "坏 appid"},         # 非法 id 跳过
-            {"steam_appid": 0, "name": "零"},                   # <=0 跳过
-            "junk",
-        ])
-        self.assertEqual(parse_infos(payload),
-                         {289070: "文明6", 1030300: "空洞骑士：丝之歌"})
-
-    def test_bad_shapes_return_empty(self):
-        self.assertEqual(parse_infos({"status": "error", "msg": "fail"}), {})
-        self.assertEqual(parse_infos({"status": "ok", "result": None}), {})
-        self.assertEqual(parse_infos({"status": "ok", "result": {}}), {})
-        self.assertEqual(parse_infos({"status": "ok", "result": {"base_infos": []}}), {})
-        self.assertEqual(parse_infos(None), {})
-        self.assertEqual(parse_infos("junk"), {})
+    def test_status_error_missing_result_and_empty_name(self):
+        self.assertIsNone(parse_name({"status": "error", "msg": "game not found"}))
+        self.assertIsNone(parse_name({"status": "ok", "result": None}))
+        self.assertIsNone(parse_name({"status": "ok", "result": {}}))
+        self.assertIsNone(parse_name({"status": "ok", "result": {"name": "  "}}))
+        self.assertIsNone(parse_name(None))
+        self.assertIsNone(parse_name("junk"))
 
 
 class HeyboxClientTest(unittest.TestCase):
@@ -173,71 +119,39 @@ class HeyboxClientTest(unittest.TestCase):
         self.assertIs(HeyboxClient.error_cls, HeyboxError)
         self.assertIs(HeyboxClient.blocked_cls, HeyboxBlocked)
 
-    def test_fetch_names_hits_batch_endpoint_with_signature(self):
-        session = FakeSession([FakeResponse(payload=infos_payload([
-            {"steam_appid": 289070, "name": "文明6"},
-            {"steam_appid": 1030300, "name": "空洞骑士：丝之歌"},
-        ]))])
+    def test_fetch_name_hits_detail_endpoint_without_hkey(self):
+        session = FakeSession([FakeResponse(payload={
+            "status": "ok", "result": {"name": "文明6"}})])
         client = self._client([])
         client.session = session
-        self.assertEqual(client.fetch_names([289070, 1030300]),
-                         {289070: "文明6", 1030300: "空洞骑士：丝之歌"})
-        call = session.calls[0]
-        self.assertTrue(call["url"].startswith(BASE + PATH_INFOS))
-        params = call["params"]
-        self.assertEqual(params["appids"], "289070,1030300")
-        # 批量接口需要 web 公共参数 + 签名字段（不再是无 hkey 的旧单条接口）
-        for key, val in WEB_BASE_PARAMS.items():
-            self.assertEqual(params[key], val)
-        self.assertEqual(call["headers"], {"Referer": "https://www.xiaoheihe.cn/"})
-        self.assertEqual(params["hkey"], hkey(PATH_INFOS, params["_time"], params["nonce"]))
-
-    def test_fetch_names_chunks_dedupes_and_handles_missing(self):
-        session = FakeSession([
-            FakeResponse(payload=infos_payload([{"steam_appid": 111, "name": "甲"}])),
-            FakeResponse(payload=infos_payload([{"steam_appid": 333, "name": "丙"}])),
-        ])
-        client = self._client([])
-        client.session = session
-        self.assertEqual(client.fetch_names([111, 222, 111, 333], batch_size=2),
-                         {111: "甲", 333: "丙"})
-        self.assertEqual([c["params"]["appids"] for c in session.calls],
-                         ["111,222", "333"])
-
-    def test_fetch_names_empty_input_no_request(self):
-        session = FakeSession([])
-        client = self._client([])
-        client.session = session
-        self.assertEqual(client.fetch_names([]), {})
-        self.assertEqual(session.calls, [])
-
-    def test_fetch_names_status_failed_raises_not_silent_miss(self):
-        client = self._client([FakeResponse(payload={
-            "status": "failed", "msg": "缺少必要参数[nonce]"})])
-        with self.assertRaises(HeyboxError):
-            client.fetch_names([289070])
-
-    def test_fetch_name_single_wrapper(self):
-        client = self._client([FakeResponse(payload=infos_payload([
-            {"steam_appid": 289070, "name": "文明6"}]))])
         self.assertEqual(client.fetch_name(289070), "文明6")
+        url = session.calls[0]["url"]
+        self.assertTrue(url.startswith("https://api.xiaoheihe.cn/game/web/get_game_detail/"))
+        # 免 hkey 形态：只有 _time + appid 两个参数，绝不能带 os_type/version
+        self.assertEqual(sorted(session.calls[0]["params"]), ["_time", "appid"])
+        self.assertEqual(session.calls[0]["params"]["appid"], "289070")
+
+    def test_fetch_name_returns_none_on_miss(self):
+        client = self._client([FakeResponse(payload={
+            "status": "error", "msg": "not found"})])
+        self.assertIsNone(client.fetch_name(999999))
 
     def test_single_403_raises_blocked_immediately(self):
         # 风控零容忍（abort_on_risk_control=True）：403 第一次就抛 Blocked，
         # 不等 5 分钟、不等第二次 —— 底座默认策略（403×2）只对其他客户端生效
         client = self._client([FakeResponse(status_code=403)])
         with self.assertRaises(HeyboxBlocked):
-            client.fetch_names([289070])
+            client.fetch_name(289070)
 
     def test_single_429_raises_blocked_immediately(self):
         client = self._client([FakeResponse(status_code=429)])
         with self.assertRaises(HeyboxBlocked):
-            client.fetch_names([289070])
+            client.fetch_name(289070)
 
     def test_exhausted_retries_raise_host_error(self):
         client = self._client([FakeResponse(status_code=500)] * 4)
         with self.assertRaises(HeyboxError):
-            client.fetch_names([289070])
+            client.fetch_name(289070)
 
 
 if __name__ == "__main__":

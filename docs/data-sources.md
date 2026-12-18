@@ -335,26 +335,6 @@ IN ₹149 = 14900 paise → 14900 / 14.303287 ≈ 1042 分 = ¥10.42
 方向写反不会报错、只会给出荒唐的比价结论，所以 `tests/test_fx.py` 专门钉了这一点。
 汇率源挂了**不让整轮失败**：沿用缓存里的旧值并在日志里告警。
 
-## 小黑盒（社区中文名，回填专用）
-
-2026-12-18 实测：
-
-- **旧接口已下线**：`GET /game/web/get_game_detail/?_time=&appid=` 返回 **HTTP 404**
-  （openresty Not Found；GitHub runner 与本地沙箱一致，**不是 IP 封禁/风控**，
-  也没有 403/429）→ 停用。
-- **现用批量接口**：`GET /game/get_game_infos/?appids=<a,b,…>` + 网页端公共参数
-  （`app=heybox&os_type=web&x_app=heybox_website&version=…` 等）+ 签名字段
-  `_time` + `nonce` + `hkey`（**免登录、免 cookie**）。返回
-  `{"status":"ok","result":{"base_infos":[{"steam_appid":289070,"name":"文明6",…}]}}`；
-  未收录的 appid 不在 `base_infos` 中且仍为 `status=ok`；`status=failed`
-  （缺参/签名错）必须当错误、不能当「没译名」。
-  实测 500 个 appid/批（0.2~0.3s，500/500 返回）、1110 个回填目标 3 次请求全部返回。
-- **签名算法**：`hkey` 来自官方 web bundle，实现与真实抓包样本锁在
-  `src/heybox.py` / `tests/test_heybox.py`；它不是密钥，但算法随前端版本可能漂移。
-- **备用单条接口**：`GET /game/share_game_detail?appid=&game_type=pc` 返回 302，
-  `Location` 的 query 里带 `title=<中文名>`（实测可用；当前回填未依赖它）。
-- 风控：403/429 首次即中止（`abort_on_risk_control`），绝不轮换 IP。
-
 ## 已排除的方案
 
 | 方案 | 排除原因 |
@@ -376,7 +356,7 @@ IN ₹149 = 14900 paise → 14900 / 14.303287 ≈ 1042 分 = ¥10.42
 | 好评率 / 评价数 / 中文名 / 厂商 | **Steam `GetItems`（批量）** | ITAD `info/v2` **仅作降级** | 批量一次全带；降级路径每轮有预算上限 |
 | 封面 | **ITAD boxart**（`assets.boxart`，随 deals 自带） | Steam `GetItems` `library_capsule` **补缺** | ITAD 无 boxart 的条目（进列表里实测约 9.5%）才用 Steam 小封面；ITAD 侧 URL 可由 `game_id` 现拼，故为主源 |
 | 各区价格 | **Steam `appdetails`（批量）** | — | 每区 1 次请求覆盖整个列表 |
-| 社区中文名 | 小黑盒 `get_game_infos`（批量 + hkey 签名，免登录） | — | 官方中文名缺位时人工触发回填（`tools/backfill_cn_names.py`），只补缺不覆盖 |
+| 社区中文名 | 小黑盒 `get_game_detail` | — | 官方中文名缺位时人工触发回填（`tools/backfill_cn_names.py`），只补缺不覆盖 |
 | 汇率 | `open.er-api.com` | — | 每日一次并缓存 |
 
 > 跨区比价另有**估算**路径（外区现价 = 外区原价缓存 × 国区比例，口径见
