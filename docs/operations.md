@@ -14,7 +14,7 @@ key 放 repository secret `ITAD_API_KEY`，用环境变量注入。
 | `daily.yml` 主跑 | **无 GitHub cron**；外部调度器 06:20 远程触发 | 全流程 + 报表发布 + data 回写 + 告警。外部调度器每天 06:20（北京）调 `workflow_dispatch`（`mode=daily`）；07:30 再检查一次，失败则复用原 run 重跑失败 job |
 | `daily.yml` 预抓 | `14 1` / 09:14 | `--prefetch`：纯 state 派生补欠账，不出报表；价值 = 到期窗口条目提前刷新供次日快照/报表 |
 | `daily.yml` 孤儿清理 | `14 7 2` / 每月 2 日 15:14 | data 分支孤立分支清理 + 清旧 Pages 部署记录 |
-| `backfill.yml` | 手动 | 通用回填入口：`script` / `args` 两个入参选定 `tools/backfill_*.py`（史低期 / Steam 封面 / 小黑盒中文名），统一注入 config + `ITAD_API_KEY` |
+| `backfill.yml` | 手动 | 通用回填入口：`script` / `args` 两个入参选定 `tools/backfill_*.py`（史低期 / Steam 封面 / 小黑盒中文名），统一注入 config + `ITAD_API_KEY`；失败只走 GitHub 通知，**不自动开 Issue** |
 | `probe.yml` | 手动 | 探针（有闸、零常驻成本） |
 | `checks.yml` | 手动 / push(main) | 提交前校验（推送 main 自动跑；一次 push 只触发一次、只校验推送尖端 = 最后一次提交） |
 
@@ -27,13 +27,15 @@ key 放 repository secret `ITAD_API_KEY`，用环境变量注入。
 ### S8 工作流加固要点
 
 - **timeout-minutes**：主跑 90 · 预抓 60 · 清理 10 · 告警 5
-- **失败自动开 Issue**：`alert` job 监听各 job failure（cancelled 不告警，有意），
-  正文附 run.py 退出码。退出码口径：`0` 成功 · `1` 未预期 · `2` 配置 ·
-  `3` 滥用封禁 · `4` 请求失败（**仅报表产出前**，页面没更新）·
+- **失败自动开 Issue（仅 `daily.yml`）**：`alert` job 监听 daily 各 job failure
+  （cancelled 不告警，有意），正文附 run.py 退出码。退出码口径：`0` 成功 ·
+  `1` 未预期 · `2` 配置 · `3` 滥用封禁 · `4` 请求失败（**仅报表产出前**，页面没更新）·
   `5` 详情/覆盖阶段失败（页面已兜底发布首版，欠账下轮自愈）——
   4/5 的判别轴是「页面是否兜底」。同日同因标题去重。
   2026-11-25 补 `GH_REPO`：alert job 没有 checkout，不设它会报
-  `fatal: not a git repository`，Issue 从未真正开出
+  `fatal: not a git repository`，Issue 从未真正开出。
+  回填（`backfill.yml`）是个人手动任务，失败有 GitHub 通知即可，**不自动开 Issue**；
+  Issue 只用来告知读者「`daily.yml`（主跑/预抓/清理）失败、今天的网站没更新」
 - **`$GITHUB_STEP_SUMMARY`**：每轮一张关键指标表 + 阶段墙钟（`run.py` 的 StageClock 写入）
 - **报表发布韧性**：「打包报表 / 发布 Pages」`if: !cancelled()` + `hashFiles` 兜底——
   退出码 5 时首版报表照常发布，页面永远可见；手动取消 / 超时连带取消时不发布半成品；
@@ -70,8 +72,9 @@ data 分支持有，main 不留 `state.json`，无需在 main 保留任何 `data
 
 ### 失败告警（两层）
 
-1. GitHub 通知设置里开启 Actions 的「仅失败时通知」（用户级设置，不用改 workflow），
-   失败自动开 Issue
+1. GitHub 通知设置里开启 Actions 的「仅失败时通知」（用户级设置，不用改 workflow）；
+   `daily.yml`（主跑/预抓/清理任一步）失败会额外自动开 Issue（告知读者站点未更新），
+   回填等手动工作流只走通知
 2. 页面内建**数据陈旧横幅**——即使通知被忽略，一打开页面就知道数据是旧的
 
 ## 错误处理

@@ -5,11 +5,12 @@
 # 本工作流只负责固定样板（checkout / state-restore / 生成 config / writeback /
 # 并发组），以及 **2026-10-10 补齐的可观测性样板**（backfill 日志审查 P2/P3，
 # 对齐 daily.yml / probe.yml）：
-#   · 捕获脚本退出码 → job output（0 成功 · 1 未预期 · 2 配置 · 3 封禁/风控）
+#   · 捕获脚本退出码 → step output（0 成功 · 1 未预期 · 2 配置 · 3 封禁/风控；供运行摘要）
 #   · 退出码 2/3 打 ::error:: 注解
 #   · $GITHUB_STEP_SUMMARY 写运行摘要（脚本 / 参数 / 退出码 / 日志尾部）
 #   · PYTHONUNBUFFERED + tee 落日志文件 + upload-artifact 存 30 天
-#   · 失败自动开 Issue（alert job，同日同因去重，daily.yml 同款）
+#   · **失败不自动开 Issue**：回填是个人手动任务（失败有 GitHub 通知即可）；
+#     自动开 Issue 只留给 daily.yml 工作流 —— 用来告诉读者「今天的网站没更新」
 # 用法：Actions 页面手动触发（workflow_dispatch）
 #   · script：要跑的脚本名（必须在 tools/ 下、以 backfill_ 开头）——默认史低期回填
 #   · args  ：原样追加到脚本后面的参数 —— 默认 `--state data/state.json`
@@ -48,8 +49,6 @@ jobs:
     timeout-minutes: 90     # 逐条查 history/v2（限流 800/300s），~7.7k 目标 ≈ 50 min
     permissions:
       contents: write      # 状态回写 data 分支
-    outputs:
-      exit_code: ${{ steps.run_script.outputs.code }}
     env:
       ITAD_API_KEY: ${{ secrets.ITAD_API_KEY }}
     steps:
@@ -165,42 +164,3 @@ jobs:
           name: backfill-log
           path: backfill_output.log
           retention-days: 30
-
-  # 失败告警（审查 #3，daily.yml alert 同款）：手动任务也可能连跑几小时，
-  # 失败没人盯就白烧了配额。同日同因去重；cancelled（手动取消/超时连带）不告警。
-  alert:
-    needs: [backfill]
-    if: always() && needs.backfill.result == 'failure'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      issues: write
-    steps:
-      - name: 开 Issue（当天同标题已开则跳过）
-        env:
-          GH_TOKEN: ${{ github.token }}
-          CODE: ${{ needs.backfill.outputs.exit_code }}
-          SCRIPT: ${{ inputs.script }}
-          ARGS: ${{ inputs.args }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-        run: |
-          TITLE="backfill 运行失败 $(TZ='Asia/Shanghai' date +%F)"   # 北京时间（AGENTS.md）
-          # 按**数值**比较（`--jq 'length'` 的 "0"/"3" 都是非空字符串，[ -n ] 会恒真）
-          count=$(gh issue list --search "in:title \"$TITLE\"" --state open --json number --jq 'length')
-          if [ "${count:-0}" -gt 0 ]; then
-            echo "今天已有同因失败 Issue（$TITLE），跳过重复创建"
-            exit 0
-          fi
-          {
-            echo "自动告警：backfill 工作流运行失败。"
-            echo
-            echo "- 运行：$RUN_URL"
-            echo "- 脚本：\`$SCRIPT\`（参数 \`$ARGS\`）"
-            echo "- 退出码：\`${CODE:-未知}\`"
-            echo
-            echo "退出码口径：0 成功 · 1 未预期 · 2 配置错误 · 3 滥用封禁/风控中止。"
-            echo
-            echo "退出码 3（封禁）时**不要轮换 IP**：先排查请求形态（间隔/参数/端点），"
-            echo "等风控解除后重跑即可 —— 回填脚本幂等，已填部分不会重复请求。"
-          } > body.md
-          gh issue create --title "$TITLE" --body-file body.md

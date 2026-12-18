@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""中文名回填（小黑盒 → game_meta.title_zh；2026-10-09，方案见 .scratch/cn-name-backfill/）。
+"""中文名回填（小黑盒 → game_meta.title_zh；2026-10-09，2026-12-18 改批量接口）。
 
 背景：``title_zh`` 现状只靠 Steam ``appdetails?l=schinese`` 逐条取 ——
 无官方中文化的游戏 Steam 回退英文名，约 2.4 万条 ``title_zh`` 存的是英文。
-本脚本从**小黑盒**（免 hkey 形态的 ``get_game_detail``）补**社区中文名**：
+本脚本从**小黑盒批量游戏信息接口**（``GET /game/get_game_infos/``，appids 批量
++ web hkey 签名，免登录；旧单条 ``/game/web/get_game_detail/`` 已 404）补**社区中文名**：
 
 - **范围 = 能进列表**（``classify.is_shown_meta``，quality + notable，2026-10-09
   用户定案：看不见的档位不花请求；B/C 全量扩展出局）；
@@ -12,20 +13,20 @@
   纯英文的才视为可补（覆盖写入，英文名在 deal ``title`` / 可由 appid 重查，无损）；
 - **质量闸**：写入要求「含 ≥1 CJK 汉字且不含假名」(:func:`src.heybox.is_cn_name`)；
   繁体原样接受（不翻译不转换）；落空记负缓存（cache ``heybox_miss``，TTL 90 天）；
-- **appid 层去重**：seen_deal 幂等键是单条折扣（同一游戏多条 deal）、ITAD
-  uuid→appid 多对一（同一游戏多个 gid）—— 一个 appid 只发**一次**请求，
-  命中后**同写所有指向它的 gid**；
-- **限速自守**：默认 2s/req、单轮 ``--limit 1500``、墙钟 60min、
-  风控信号（403/429/连续 ≥3 次请求失败）立即停止本轮并**落盘已填部分**退出 ——
+- **appid 层去重 + 批量请求**：seen_deal 幂等键是单条折扣（同一游戏多条 deal）、
+  ITAD uuid→appid 多对一（同一游戏多个 gid）—— 同一 appid 聚成一组，按
+  ``--batch-size``（默认取 ``src.heybox.BATCH_SIZE``）批量查，命中后**同写所有指向它的 gid**；
+- **限速自守**：默认 2s/批、单轮 ``--limit 1500`` appid、墙钟 60min、
+  风控信号（403/429/连续 ≥3 次批量请求失败）立即停止本轮并**落盘已填部分**退出 ——
   宁慢勿封，绝不轮换 IP；
-- **防接口漂移**：按评价数降序先查热门，若前 10 条命中率仍为 0 → 判定响应
-  形态漂移 / 静默风控，中止本轮（参数错必须当错误，不能当「没数据」）。
+- **防接口漂移**：按评价数降序先查热门，若累计 ≥10 个 appid 仍零命中 → 判定
+  响应形态漂移 / 静默风控，中止本轮且**不落负缓存**（参数错必须当错误，不能当「没数据」）。
 
 用法（本机试跑 / Actions ``backfill.yml`` 同一入口，script 参数选本脚本）::
 
     python tools/backfill_cn_names.py --state data/state.json --dry-run --limit 5   # 探针
     python tools/backfill_cn_names.py --state data/state.json                       # 正式一轮
-    python tools/backfill_cn_names.py --limit 30                                    # 抽样
+    python tools/backfill_cn_names.py --limit 30 --batch-size 100                   # 抽样
 """
 
 from __future__ import annotations
@@ -40,7 +41,13 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from src import classify  # noqa: E402
 from src.config import load_config  # noqa: E402
-from src.heybox import HeyboxBlocked, HeyboxClient, has_cjk, is_cn_name  # noqa: E402
+from src.heybox import (  # noqa: E402
+    BATCH_SIZE,
+    HeyboxBlocked,
+    HeyboxClient,
+    has_cjk,
+    is_cn_name,
+)
 from src.httpclient import Blocked, HttpError  # noqa: E402
 from src.pipeline import log  # noqa: E402  统一输出出口（stdout + flush）
 from src.ratelimit import RateLimiter  # noqa: E402
@@ -53,11 +60,13 @@ from tools.backfill_common import (  # noqa: E402
 )
 
 #: 每轮默认限量（用户 2026-10-09 定案「限时限量、不图快不图量」）：
-#: 2s/req × 1500 ≈ 50min，稳在墙钟预算与 Actions 90min 上限之内。
+#: 批量 500 appid/请求，1500 appid ≈ 3 批，远在墙钟预算与 Actions 90min 上限之内。
 DEFAULT_LIMIT = 1500
+#: 单批 appid 数：唯一默认值在 src.heybox.BATCH_SIZE（实测口径见 docs/data-sources.md）
+DEFAULT_BATCH_SIZE = BATCH_SIZE
 #: 单轮墙钟预算（秒）：到点优雅收尾落盘退出，不管跑了多少（用户定案）。
 DEFAULT_TIME_BUDGET = 3600
-#: 请求间隔默认值：小黑盒无官方配额文档，宁慢勿封（探针全绿后可 --min-interval 1.5 试水）。
+#: 请求间隔默认值：小黑盒无官方配额文档，宁慢勿封（批量后请求数很少，仍守 2s/批）。
 DEFAULT_MIN_INTERVAL = 2.0
 #: 落空负缓存 TTL（天）：期内不重查已知落空；到期自动重查（小黑盒日后补了译名可自愈）。
 DEFAULT_MISS_TTL_DAYS = 90
@@ -67,8 +76,7 @@ CONSECUTIVE_FAIL_LIMIT = 3
 #: 零命中守卫：先查的都是评价数最多的热门游戏，小黑盒几乎必有中文名；
 #: 查了这么多还一个没中 → 响应形态漂移 / 静默风控，中止。
 ZERO_HIT_GUARD = 10
-#: 进度心跳间隔（请求数）：2s/req 正式跑约 50 分钟，此前只有 dry-run 才逐条打印、
-#: 正式跑静默（backfill 日志审查 P1）。每 50 次请求报一次进度。
+#: 进度心跳间隔（appid 数）：每跨过该阈值报一次进度（按批检查；0 = 关闭）。
 HEARTBEAT_EVERY = 50
 
 #: 中止原因 → 统计键（Blocked / 连续失败 / 零命中 / 时间到）。前三个按风控处理。
@@ -126,86 +134,115 @@ def select_targets(state: State, cfg: dict, now: datetime,
     return [(appid, sorted(gids)) for appid, (_, gids) in ordered]
 
 
-def backfill(state: State, fetch_name, targets: list[tuple[int, list[str]]],
+def backfill(state: State, fetch_names, targets: list[tuple[int, list[str]]],
              now: datetime, limit: int = 0, time_budget: float = 0.0,
              clock=time.monotonic, dry_run: bool = False, *,
+             batch_size: int = DEFAULT_BATCH_SIZE,
              heartbeat_every: int = HEARTBEAT_EVERY, progress=None) -> dict:
-    """逐个查小黑盒、过质量闸、写 ``game_meta[gid].title_zh``（受控写口）。
+    """按批查小黑盒、过质量闸、写 ``game_meta[gid].title_zh``（受控写口）。
 
-    ``fetch_name(appid) -> str | None`` 由调用方注入（真跑是
-    :meth:`HeyboxClient.fetch_name` 的偏函数，测试注入假函数）。
-    ``targets`` 由 :func:`select_targets` 给出（main 只调一次 select，
-    传入本函数 —— 修掉「打印一遍、内部再扫一遍」的双重全量扫描）。
+    ``fetch_names(appids) -> dict[int, str]`` 由调用方注入（真跑是
+    :meth:`HeyboxClient.fetch_names`，测试注入假函数，一次调用对应一个
+    ``batch_size`` 批次）。``targets`` 由 :func:`select_targets` 给出（main 只
+    调一次 select，传入本函数 —— 修掉「打印一遍、内部再扫一遍」的双重全量扫描）。
     返回统计；**风控级中止**（Blocked 上抛 / 连续失败 / 零命中 / 时间到）通过
     ``stats["aborted"]`` 报告而非异常——调用方拿到部分成果先落盘再退出。
 
     命中/落空都**同写该 appid 名下的所有 gid**（uuid 多对一：一次请求喂饱全组）。
     ``dry_run``：照常发请求、照常统计，但**不写任何状态**（探针用）。
+    ``limit`` 仍是「最多查多少个 appid」（不是批次数）；批量后只剩几批请求，
+    ``--min-interval`` 仍对每次批量请求生效。
+    ``stats["errors"]`` 按**失败批次数**计（不是 appid 数）；``failed_appids`` 是
+    因请求失败被跳过的 appid 数（未记负缓存，下轮可重试）。
 
-    **进度心跳**：每 ``heartbeat_every`` 次成功请求调一次
-    ``progress(stats, elapsed_seconds)``（不传则静默）—— 正式跑约 50 分钟，
-    没有心跳就无法区分「在跑 / 被风控 / 卡死」；统计末尾附带 ``elapsed``。
+    **进度心跳**：每跨过 ``heartbeat_every`` 的整数倍 appid 阈值（按批检查）调一次
+    ``progress(stats, elapsed_seconds)``；``0`` = 关闭（不传 progress 则静默）。
+    零命中守卫触发时整批结果丢弃、**不落负缓存**（响应异常不能写 90 天黑名单）。
+    统计末尾附带 ``elapsed``。
     """
     stats = {"targets": len(targets), "requested": 0, "filled": 0, "missed": 0,
-             "errors": 0,
+             "errors": 0, "failed_appids": 0, "batches": 0,
              "aborted": None}
     start = clock()
     consecutive_failures = 0
+    plan = targets[:limit] if limit and limit > 0 else targets
+    size = max(1, int(batch_size))
+    next_heartbeat = heartbeat_every
 
-    for appid, gids in targets:
-        if limit and stats["requested"] >= limit:
-            break
+    for offset in range(0, len(plan), size):
+        chunk = plan[offset:offset + size]
         if time_budget and clock() - start > time_budget:
             stats["aborted"] = ABORT_TIME_UP        # 时间到：优雅收尾，不算风控
             break
+        appids = [appid for appid, _ in chunk]
         try:
-            name = fetch_name(appid)
+            names = fetch_names(appids) or {}
         except Blocked:
             stats["aborted"] = ABORT_BLOCKED        # 滥用封禁：绝不硬扛
             break
         except HttpError as exc:
             stats["errors"] += 1
+            stats["failed_appids"] += len(chunk)
             consecutive_failures += 1
-            print(f"[warn] appid={appid} 小黑盒请求失败：{exc}",
+            print(f"[warn] 小黑盒批量请求失败（{len(chunk)} 个 appid）：{exc}",
                   file=sys.stderr, flush=True)
             if consecutive_failures >= CONSECUTIVE_FAIL_LIMIT:
                 stats["aborted"] = ABORT_CONSECUTIVE
                 break
             continue
         consecutive_failures = 0
-        stats["requested"] += 1
+        stats["batches"] += 1
+        stats["requested"] += len(chunk)
 
-        if is_cn_name(name):
-            if not dry_run:
-                for gid in gids:                    # uuid 多对一：一次请求喂饱全组
-                    state.set_title_zh(gid, name.strip(), now)
-            stats["filled"] += len(gids)
-            if dry_run:
-                log(f"[dry-run] appid={appid}（{len(gids)} 个 gid）→ {name}")
-        else:
-            if not dry_run:
-                for gid in gids:
-                    state.heybox_miss(gid, now)     # 落空负缓存：TTL 内不重查
-            stats["missed"] += len(gids)
-            if dry_run and name:
-                log(f"[dry-run] appid={appid} 非中文名，不入库：{name!r}")
-
-        if stats["requested"] >= ZERO_HIT_GUARD and stats["filled"] == 0:
+        # 先评估整批结果：零命中守卫触发时本批不写任何状态（不能把异常响应记成负缓存）
+        outcomes = []
+        batch_filled = 0
+        for appid, gids in chunk:
+            name = names.get(appid)
+            hit = is_cn_name(name)
+            outcomes.append((appid, gids, name, hit))
+            if hit:
+                batch_filled += len(gids)
+        if stats["requested"] >= ZERO_HIT_GUARD and stats["filled"] + batch_filled == 0:
             stats["aborted"] = ABORT_ZERO_HIT       # 热门游戏全落空 = 形态漂移/静默风控
             break
-        if heartbeat_every and progress and stats["requested"] % heartbeat_every == 0:
+
+        for appid, gids, name, hit in outcomes:
+            if hit:
+                if not dry_run:
+                    for gid in gids:                # uuid 多对一：一次请求喂饱全组
+                        state.set_title_zh(gid, name.strip(), now)
+                stats["filled"] += len(gids)
+                if dry_run:
+                    log(f"[dry-run] appid={appid}（{len(gids)} 个 gid）→ {name}")
+            else:
+                if not dry_run:
+                    for gid in gids:
+                        state.heybox_miss(gid, now)  # 落空负缓存：TTL 内不重查
+                stats["missed"] += len(gids)
+                if dry_run and name:
+                    log(f"[dry-run] appid={appid} 非中文名，不入库：{name!r}")
+
+        if progress and heartbeat_every > 0 and stats["requested"] >= next_heartbeat:
             progress(stats, clock() - start)
+            while next_heartbeat <= stats["requested"]:
+                next_heartbeat += heartbeat_every
+    if stats["aborted"] is None and stats["errors"] and stats["requested"] == 0:
+        # 全部批次都失败（如目标少到不足 CONSECUTIVE_FAIL_LIMIT 批）：不能当成功收尾
+        stats["aborted"] = ABORT_CONSECUTIVE
     stats["elapsed"] = clock() - start
     return stats
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(
-        description="中文名回填（小黑盒 get_game_detail → game_meta.title_zh）")
+        description="中文名回填（小黑盒 get_game_infos 批量 → game_meta.title_zh）")
     parser.add_argument("--state", default="data/state.json", help="state.json 路径（默认 data/state.json）")
     parser.add_argument("--config", default="config.json", help="配置文件（默认 config.json）")
     parser.add_argument("--limit", type=int, default=DEFAULT_LIMIT,
                         help=f"单轮最多查多少个 appid（默认 {DEFAULT_LIMIT}；0=不限，靠墙钟预算兜底）")
+    parser.add_argument("--batch-size", type=int, default=DEFAULT_BATCH_SIZE,
+                        help=f"每批 appid 数（默认/上限 {DEFAULT_BATCH_SIZE}，见 data-sources.md）")
     parser.add_argument("--min-interval", type=float, default=DEFAULT_MIN_INTERVAL,
                         help=f"请求最小间隔秒数（默认 {DEFAULT_MIN_INTERVAL}s，宁慢勿封）")
     parser.add_argument("--time-budget", type=int, default=DEFAULT_TIME_BUDGET,
@@ -215,6 +252,13 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true",
                         help="只查不写（探针：--limit 5 --dry-run 看打印的名字对不对）")
     args = parser.parse_args()
+    if args.batch_size < 1:
+        print("--batch-size 必须 >= 1", file=sys.stderr, flush=True)
+        return 2
+    if args.batch_size > BATCH_SIZE:
+        log(f"[warn] --batch-size {args.batch_size} 超过接口批大小 {BATCH_SIZE}，"
+            f"按 {BATCH_SIZE} 处理")
+        args.batch_size = BATCH_SIZE
 
     state_path = Path(args.state)
     if not state_path.is_file():
@@ -238,7 +282,8 @@ def main() -> int:
     total_label = min(args.limit, len(targets)) if args.limit else len(targets)
     log(f"回填目标（能进列表、缺中文名、负缓存外）：{len(targets)} 个 appid"
         f"（覆盖 {gid_total} 个 gid）｜间隔 ≥{args.min_interval}s"
-        f"｜limit={args.limit or '不限'}｜预算 {args.time_budget}s"
+        f"｜limit={args.limit or '不限'}｜批量 {args.batch_size}/批"
+        f"｜预算 {args.time_budget}s"
         + ("｜DRY-RUN" if args.dry_run else ""))
 
     def progress(stats: dict, elapsed: float) -> None:
@@ -247,20 +292,23 @@ def main() -> int:
             f"已填 {stats['filled']} · 落空 {stats['missed']} · "
             f"失败 {stats['errors']} · 速率 {rate:.0f}/min · 已用 {fmt_mmss(elapsed)}")
 
-    stats = backfill(state, client.fetch_name, targets, now,
+    stats = backfill(state, client.fetch_names, targets, now,
                      limit=args.limit, time_budget=float(args.time_budget),
-                     dry_run=args.dry_run, progress=progress)
+                     dry_run=args.dry_run, batch_size=args.batch_size,
+                     progress=progress)
 
     elapsed = stats["elapsed"]
     rate = stats["requested"] / (elapsed / 60) if elapsed > 0 else 0.0
     aborted_reason = {
         ABORT_BLOCKED: "小黑盒风控封禁（403/429）",
-        ABORT_CONSECUTIVE: f"连续 ≥{CONSECUTIVE_FAIL_LIMIT} 次请求失败",
-        ABORT_ZERO_HIT: f"前 {ZERO_HIT_GUARD} 条零命中（响应形态漂移或静默风控）",
+        ABORT_CONSECUTIVE: f"连续 ≥{CONSECUTIVE_FAIL_LIMIT} 次批量请求失败或全部请求失败",
+        ABORT_ZERO_HIT: f"累计 ≥{ZERO_HIT_GUARD} 个 appid 零命中（整批未落负缓存；"
+                        f"响应形态漂移或静默风控）",
         ABORT_TIME_UP: "墙钟预算用尽（正常收尾）",
     }.get(stats["aborted"])
-    log(f"请求 {stats['requested']}｜命中 {stats['filled']}｜落空 {stats['missed']}"
-        f"｜单条失败 {stats['errors']}")
+    log(f"请求 {stats['requested']} 个 appid（批量 {stats['batches']} 次）｜"
+        f"命中 {stats['filled']}｜落空 {stats['missed']}"
+        f"｜请求失败 {stats['errors']} 批（跳过 {stats['failed_appids']} 个 appid，下轮可重试）")
     log(f"小黑盒请求 {client.calls} 次（限流事件 {client.rate_limit_events}）· "
         f"异常事件：{summarize_events(client.events)}")
     log(f"总耗时 {fmt_mmss(elapsed)}"
@@ -270,7 +318,9 @@ def main() -> int:
         ("结果", ("dry-run（不写盘）" if args.dry_run else
                   f"已填 {stats['filled']} / 落空 {stats['missed']}")
                 + (f"；中止：{aborted_reason}" if aborted_reason else "")),
-        ("请求数", f"{stats['requested']}/{total_label}（单条失败 {stats['errors']}）"),
+        ("请求数", f"{stats['requested']}/{total_label} 个 appid"
+                   f"（批量 {stats['batches']} 次，请求失败 {stats['errors']} 批 / "
+                   f"跳过 {stats['failed_appids']} 个 appid）"),
         ("小黑盒请求", f"{client.calls} 次（限流事件 {client.rate_limit_events}）"),
         ("异常事件", summarize_events(client.events)),
         ("总耗时", fmt_mmss(elapsed) + (f"（{rate:.0f}/min）" if stats["requested"] else "")),

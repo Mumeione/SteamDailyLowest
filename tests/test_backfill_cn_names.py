@@ -1,14 +1,14 @@
 # -*- coding: utf-8 -*-
 """中文名回填（``tools/backfill_cn_names.py``，2026-10-09）单测。
 
-不发任何网络请求：``fetch_name`` 注入假函数。覆盖：
+不发任何网络请求：``fetch_names`` 批量假函数注入。覆盖：
 
 - :func:`select_targets`：只取能进列表（``classify.is_shown_meta``）+ 缺中文名
   （无 CJK）+ 负缓存外；**appid 层去重**（同游戏多条 deal / uuid 多对一两层）；
   **评价数降序**（热门优先，零命中守卫依赖这个次序）；``miss_ttl_days`` 生效；
 - :func:`backfill`：命中写 ``title_zh``（受控写口、**同写 appid 全部 gid**）/
-  单字《茧》过闸 / 假名拒收 / 落空记负缓存 / ``--limit`` 限量（按请求数）/
-  墙钟预算到点收尾 / 连续失败中止 / Blocked 中止不炸 / 零命中守卫 /
+  单字《茧》过闸 / 假名拒收 / 落空记负缓存 / ``--limit`` 按 appid 数限量（非批次数）/
+  墙钟预算到点收尾 / 连续失败中止 / Blocked 中止不炸 / 零命中守卫不落负缓存 /
   ``dry_run`` 不写任何状态。
 
 ``CFG`` 从 ``config.DEFAULTS`` 派生（别手抄三值——DEFAULTS 调整会静默漂移）。
@@ -119,10 +119,17 @@ class SelectTargetsTest(BaseStateCase):
                          [(289070, ["g"])])
 
 
+def names_of(name=None):
+    """批量假函数：所有 appid 都返回同一个 name（None = 全部落空）。"""
+    def fetch(appids):
+        return {} if name is None else {a: name for a in appids}
+    return fetch
+
+
 class BackfillTest(BaseStateCase):
     def test_fills_title_zh_via_controlled_write(self):
         self._game("g", 500)
-        stats = backfill(self.state, lambda appid: "文明6",
+        stats = backfill(self.state, names_of("文明6"),
                          [(289070, ["g"])], NOW)
         self.assertEqual((stats["filled"], stats["missed"], stats["requested"]), (1, 0, 1))
         self.assertIsNone(stats["aborted"])
@@ -133,22 +140,38 @@ class BackfillTest(BaseStateCase):
         # uuid 多对一：一次请求必须喂饱同 appid 的全部 gid
         self._game("uuid-b", 500, appid=221100)
         self._game("uuid-a", 500, appid=221100)
-        stats = backfill(self.state, lambda appid: "DayZ僵尸末日",
+        stats = backfill(self.state, names_of("DayZ僵尸末日"),
                          [(221100, ["uuid-a", "uuid-b"])], NOW)
         self.assertEqual(stats["filled"], 2)
-        self.assertEqual(stats["requested"], 1)         # 只发一次请求
+        self.assertEqual(stats["requested"], 1)         # 只查一次 appid
         self.assertEqual(self.state.game_meta["uuid-a"]["title_zh"], "DayZ僵尸末日")
         self.assertEqual(self.state.game_meta["uuid-b"]["title_zh"], "DayZ僵尸末日")
 
+    def test_batches_group_multiple_appids(self):
+        for i in range(3):
+            self._game(f"g{i}", 500 - i, appid=1000 + i)
+        seen: list[list[int]] = []
+
+        def fetch(appids):
+            seen.append(list(appids))
+            return {a: "文明6" for a in appids}
+
+        targets = select_targets(self.state, CFG, NOW)
+        stats = backfill(self.state, fetch, targets, NOW, batch_size=2)
+        self.assertEqual(len(seen), 2)                  # 2 + 1 两批
+        self.assertEqual(stats["batches"], 2)
+        self.assertEqual(stats["requested"], 3)
+        self.assertEqual(stats["filled"], 3)
+
     def test_single_char_cocoon_is_accepted(self):
         self._game("g", 500)
-        stats = backfill(self.state, lambda appid: "茧", [(289070, ["g"])], NOW)
+        stats = backfill(self.state, names_of("茧"), [(289070, ["g"])], NOW)
         self.assertEqual(stats["filled"], 1)
         self.assertEqual(self.state.game_meta["g"]["title_zh"], "茧")
 
     def test_kana_name_rejected_and_recorded_as_miss(self):
         self._game("g", 500)
-        stats = backfill(self.state, lambda appid: "魔女の旅",
+        stats = backfill(self.state, names_of("魔女の旅"),
                          [(289070, ["g"])], NOW)
         self.assertEqual((stats["filled"], stats["missed"]), (0, 1))
         self.assertNotIn("title_zh", self.state.game_meta["g"])     # 不覆盖
@@ -157,7 +180,7 @@ class BackfillTest(BaseStateCase):
     def test_miss_records_negative_cache_for_every_uuid(self):
         self._game("uuid-b", 500, appid=221100)
         self._game("uuid-a", 500, appid=221100)
-        stats = backfill(self.state, lambda appid: None,
+        stats = backfill(self.state, names_of(None),
                          [(221100, ["uuid-a", "uuid-b"])], NOW)
         self.assertEqual(stats["missed"], 2)
         self.assertIsNotNone(self.state.heybox_missed_at("uuid-a"))
@@ -165,21 +188,22 @@ class BackfillTest(BaseStateCase):
 
     def test_none_returns_count_as_miss(self):
         self._game("g", 500)
-        stats = backfill(self.state, lambda appid: None, [(289070, ["g"])], NOW)
+        stats = backfill(self.state, names_of(None), [(289070, ["g"])], NOW)
         self.assertEqual(stats["missed"], 1)
 
-    def test_limit_caps_requests(self):
+    def test_limit_caps_appids_not_batches(self):
         for i in range(5):
             self._game(f"g{i}", 500 - i, appid=1000 + i)
         seen: list[int] = []
 
-        def fetch(appid):
-            seen.append(appid)
-            return "文明6"
+        def fetch(appids):
+            seen.extend(appids)
+            return {a: "文明6" for a in appids}
 
         targets = select_targets(self.state, CFG, NOW)
-        backfill(self.state, fetch, targets, NOW, limit=3)
-        self.assertEqual(len(seen), 3)                  # limit 按「请求数」计
+        stats = backfill(self.state, fetch, targets, NOW, limit=3, batch_size=2)
+        self.assertEqual(seen, [1000, 1001, 1002])      # limit 按 appid 数计
+        self.assertEqual(stats["requested"], 3)
 
     def test_time_budget_stops_gracefully(self):
         for i in range(5):
@@ -191,8 +215,8 @@ class BackfillTest(BaseStateCase):
             return tick["t"]
 
         targets = select_targets(self.state, CFG, NOW)
-        stats = backfill(self.state, lambda appid: "文明6", targets, NOW,
-                         time_budget=250.0, clock=clock)
+        stats = backfill(self.state, names_of("文明6"), targets, NOW,
+                         time_budget=250.0, clock=clock, batch_size=1)
         self.assertEqual(stats["aborted"], ABORT_TIME_UP)
         self.assertLess(stats["requested"], 5)          # 没跑完就收了
 
@@ -201,53 +225,124 @@ class BackfillTest(BaseStateCase):
         self._game("g2", 400, appid=1001)
         self._game("g3", 300, appid=1002)
 
-        def fetch(appid):
+        def fetch(appids):
             raise HttpError("boom")
 
         targets = select_targets(self.state, CFG, NOW)
-        stats = backfill(self.state, fetch, targets, NOW)
+        stats = backfill(self.state, fetch, targets, NOW, batch_size=1)
         self.assertEqual(stats["aborted"], ABORT_CONSECUTIVE)
         self.assertEqual(stats["errors"], 3)            # 连续第 3 次才停
+        # 请求失败 ≠ 落空：绝不能记 heybox_miss 负缓存
+        for i in range(3):
+            self.assertIsNone(self.state.heybox_missed_at(f"g{i}"))
+
+    def test_all_batches_failed_aborts_even_below_consecutive_limit(self):
+        self._game("g", 500)
+        self._game("g2", 400, appid=1001)
+
+        def fetch(appids):
+            raise HttpError("系统错误")
+
+        targets = select_targets(self.state, CFG, NOW)
+        stats = backfill(self.state, fetch, targets, NOW)   # 一批 2 个 appid，全失败
+        self.assertEqual(stats["aborted"], ABORT_CONSECUTIVE)
+        self.assertEqual(stats["errors"], 1)
+        self.assertIsNone(self.state.heybox_missed_at("g"))
 
     def test_single_failure_then_success_continues(self):
         self._game("g", 500)
         self._game("g2", 400, appid=1001)
         flips = {"n": 0}
 
-        def fetch(appid):
+        def fetch(appids):
             flips["n"] += 1
             if flips["n"] == 1:
                 raise HttpError("transient")
-            return "文明6"
+            return {a: "文明6" for a in appids}
 
         targets = select_targets(self.state, CFG, NOW)
-        stats = backfill(self.state, fetch, targets, NOW)
+        stats = backfill(self.state, fetch, targets, NOW, batch_size=1)
         self.assertIsNone(stats["aborted"])
         self.assertEqual(stats["filled"], 1)            # 偶发失败不弃轮
 
     def test_blocked_aborts_without_raising(self):
         self._game("g", 500)
 
-        def fetch(appid):
+        def fetch(appids):
             raise HeyboxBlocked("403 封禁（风控零容忍，立即中止）")
 
         stats = backfill(self.state, fetch, [(289070, ["g"])], NOW)
         self.assertEqual(stats["aborted"], "blocked")   # 部分成果保留，由 main 落盘
 
-    def test_zero_hit_guard_aborts_after_ten_requests(self):
+    def test_zero_hit_guard_aborts_after_ten_appids(self):
         for i in range(12):
             self._game(f"g{i}", 500 - i, appid=1000 + i)
         targets = select_targets(self.state, CFG, NOW)
-        stats = backfill(self.state, lambda appid: None, targets, NOW)
+        stats = backfill(self.state, names_of(None), targets, NOW, batch_size=10)
         self.assertEqual(stats["aborted"], ABORT_ZERO_HIT)
         self.assertEqual(stats["requested"], 10)        # 查满守卫阈值即停
+        # 守卫触发时整批丢弃：不能把异常响应落成 90 天负缓存
+        self.assertEqual(stats["missed"], 0)
+        self.assertIsNone(self.state.heybox_missed_at("g0"))
+
+    def test_zero_hit_guard_large_batch_writes_no_negative_cache(self):
+        """默认大批量（→ 首批就过阈值）零命中时不能落任何负缓存。"""
+        for i in range(12):
+            self._game(f"g{i}", 500 - i, appid=1000 + i)
+        targets = select_targets(self.state, CFG, NOW)
+        stats = backfill(self.state, names_of(None), targets, NOW, batch_size=500)
+        self.assertEqual(stats["aborted"], ABORT_ZERO_HIT)
+        self.assertEqual(stats["requested"], 12)
+        self.assertEqual(stats["missed"], 0)
+        for i in range(12):
+            self.assertIsNone(self.state.heybox_missed_at(f"g{i}"))
+
+    def test_heartbeat_progress_and_zero_disables(self):
+        for i in range(3):
+            self._game(f"g{i}", 500 - i, appid=1000 + i)
+        targets = select_targets(self.state, CFG, NOW)
+        calls: list[int] = []
+        backfill(self.state, names_of("文明6"), targets, NOW,
+                 batch_size=2, heartbeat_every=1,
+                 progress=lambda stats, elapsed: calls.append(stats["requested"]))
+        self.assertEqual(calls, [2, 3])
+        calls.clear()
+        backfill(self.state, names_of("文明6"), targets, NOW,
+                 batch_size=2, heartbeat_every=0,
+                 progress=lambda stats, elapsed: calls.append(stats["requested"]))
+        self.assertEqual(calls, [])
+
+    def test_failed_batch_skips_appids_without_negative_cache(self):
+        for i in range(3):
+            self._game(f"g{i}", 500 - i, appid=1000 + i)
+
+        def fetch(appids):
+            if 1000 in appids:
+                raise HttpError("batch boom")
+            return {a: "文明6" for a in appids}
+
+        targets = select_targets(self.state, CFG, NOW)
+        stats = backfill(self.state, fetch, targets, NOW, batch_size=1)
+        self.assertEqual(stats["errors"], 1)
+        self.assertEqual(stats["failed_appids"], 1)
+        self.assertEqual(stats["filled"], 2)
+        self.assertIsNone(self.state.heybox_missed_at("g0"))
+        self.assertEqual(self.state.game_meta["g1"]["title_zh"], "文明6")
+        self.assertEqual(self.state.game_meta["g2"]["title_zh"], "文明6")
 
     def test_dry_run_requests_but_writes_nothing(self):
         self._game("g", 500)
-        stats = backfill(self.state, lambda appid: "文明6",
+        stats = backfill(self.state, names_of("文明6"),
                          [(289070, ["g"])], NOW, dry_run=True)
         self.assertEqual(stats["filled"], 1)
         self.assertNotIn("title_zh", self.state.game_meta["g"])
+        self.assertIsNone(self.state.heybox_missed_at("g"))
+
+    def test_dry_run_miss_writes_no_negative_cache(self):
+        self._game("g", 500)
+        stats = backfill(self.state, names_of(None),
+                         [(289070, ["g"])], NOW, dry_run=True)
+        self.assertEqual(stats["missed"], 1)
         self.assertIsNone(self.state.heybox_missed_at("g"))
 
 
